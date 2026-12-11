@@ -1,0 +1,9 @@
+# dsh-auto-flip bundle patch: inserts the host-side row into a profile.
+#
+# Host-only plugin: it never renders in the browser GUI, so no `dsh.client`
+# declaration is required — only the Node host half (exports ".") is served.
+# The extension id (`auto-flip`) doubles as this plugin's integration slot in
+# the task-board ledger (task.integrations['auto-flip']).
+- insert:
+    - id: auto-flip
+      name: 'dsh-auto-flip'

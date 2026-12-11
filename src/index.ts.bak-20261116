@@ -1,0 +1,304 @@
+import type { Context } from '@deepseek-ai/cordis'
+
+/**
+ * The host elaborates the cordis Events map with agent/session lifecycle
+ * events that live outside @deepseek-ai/cordis (they come from
+ * dsh-agent-loop). Declare the ones this plugin subscribes to so the strict
+ * `ctx.on<K extends keyof Events>` overload typechecks against the host's
+ * actual dispatch contract.
+ */
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    'agent/inbox/inserted'(payload: { agent?: { id?: string } }): void
+  }
+}
+
+/**
+ * dsh-auto-flip host plugin.
+ *
+ * Binds task-board cards to the DSH dialog session that works them, and
+ * reflects that conversation's activity on the board. Two linked behaviors:
+ *
+ *  1) AUTO-FLIP (original): when a message arrives in a card's execution
+ *     session AND the card is currently settled (backlog / done), move the
+ *     card back to running. This makes "the dialog kept working a done card"
+ *     show as "card is running again".
+ *
+ *  2) SESSION-BIND (new): a `task_board_bind` tool lets the agent say "the
+ *     card I'm about to work lives in THIS dialog session". The binding is
+ *     stored in the card's own `integration['auto-flip']` payload (persisted
+ *     in the ledger), keyed by a dialog session id. From then on the auto-flip
+ *     matcher treats that session as the card's session, so the card tracks
+ *     the same dialog even when the card was never `task_board_run` from it.
+ *
+ * This closes the gap that a dialog working a task directly (never via
+ * `task_board_run`) had no board linkage: the ledger only stores
+ * `executions[].sessionId`, which is set the first time a card is run. A card
+ * created in a dialog and worked there directly had no session record, so
+ * nothing could flip it. The binding supplies that record without minting a
+ * fresh execution session (which is what the user rejected).
+ *
+ * WHY a TaskBoardExtension instead of calling ctx.taskBoard directly:
+ * the board owns the status gates (running lock, permission confirmation,
+ * acceptance contract) and delivers the live host face to registered
+ * extensions via start(host). Registering as an extension keeps this plugin
+ * driving those same gates and degrades to a no-op when the board is absent
+ * (`ctx.inject` leaves the fiber inert instead of crashing the boot).
+ */
+
+/** The board extension registry keyed under this service name; kept as a
+ * module constant so it cannot drift from the board's own core/extension. */
+export const TASK_BOARD_SERVICE_NAME = 'taskBoard'
+
+/**
+ * Internal defaults. Deliberately NOT exported as `Config`: Cordis treats a
+ * module-scope `Config` export as a Standard Schema and calls
+ * `Config["~standard"].validate(config)` at boot (resolveConfig in
+ * @deepseek-ai/cordis). A plain object here crashes the fiber with
+ * "Cannot read properties of undefined (reading 'validate')" and the whole
+ * plugin fails to activate ("1 entry did not activate"). Keep this private.
+ * There are no configurable fields for now.
+ */
+const DEFAULTS = {
+  /** Milliseconds to wait before flipping the same session again. */
+  debounceMs: 5000,
+  /** InitiatedBy marker recorded on the move. */
+  initiator: 'auto-flip:session-resumed',
+  /** The extension id this plugin registers under; also its integration slot. */
+  extensionId: 'auto-flip',
+}
+
+/** Recent per-session flip time, to debounce chat-streams that emit per-byte. */
+const lastFlipMap = new Map<string, number>()
+
+/* ------------------------- task-board host shapes ------------------------- */
+
+/** Minimal slice of a task-board card used by this plugin. */
+interface BoardTask {
+  id: string
+  status: 'backlog' | 'todo' | 'running' | 'done' | 'failed'
+  executions: Array<{ sessionId?: string }>
+  integrations?: Record<string, unknown>
+}
+
+/** The live host face delivered to registered extensions on start(host). */
+interface BoardExtensionHost {
+  tasks: {
+    list(): BoardTask[]
+    get(id: string): BoardTask | undefined
+    setStatus(id: string, status: string, initiator?: string): void
+  }
+  integration: {
+    write(taskId: string, payload: unknown): void
+  }
+  registerTool?(tool: unknown): (() => void) | undefined
+}
+
+/** Shape of an extension registration accepted by the board. */
+interface BoardExtensionRegistration {
+  id: string
+  apiVersion: number
+  start(host: BoardExtensionHost): void
+  stop(): void
+}
+
+/* ------------------------------- matcher --------------------------------- */
+
+/** Guard against missing optional integration data. */
+function boundDialogSession(
+  task: BoardTask,
+  extensionId: string,
+): string | undefined {
+  const data = task.integrations?.[extensionId]
+  const dialog =
+    typeof data !== 'object' || data === null ? undefined : (data as Record<string, unknown>).dialogSession
+  return typeof dialog === 'string' && dialog.length > 0 ? dialog : undefined
+}
+
+/**
+ * Find a settled card (backlog / done) owned by `sessionId`. A card is owned
+ * when either one of its runs executed in that session, OR the card was bound
+ * to that dialog session via `task_board_bind`.
+ */
+function matchSettledCard(
+  host: BoardExtensionHost,
+  sessionId: string,
+  extensionId: string,
+): BoardTask | undefined {
+  const tasks = host.tasks.list()
+  for (const task of tasks) {
+    // Only cards that are currently settled (not already running / failed).
+    if (task.status !== 'backlog' && task.status !== 'done') continue
+    const owns = task.executions.some((execution) => execution.sessionId === sessionId)
+    if (owns) return task
+    const bound = boundDialogSession(task, extensionId)
+    if (bound === sessionId) return task
+  }
+  return undefined
+}
+
+/* -------------------------------- handler -------------------------------- */
+
+/**
+ * Handle one inserted user message: if it belongs to a settled card's session
+ * (by run history or binding), move the card back to running.
+ */
+function handleInboxInserted(
+  ctx: Context,
+  host: BoardExtensionHost,
+  payload: { agent?: { id?: string } },
+  extensionId: string,
+): void {
+  const sessionId = payload.agent?.id
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return
+
+  const task = matchSettledCard(host, sessionId, extensionId)
+  if (task === undefined) return
+
+  const now = Date.now()
+  const prev = lastFlipMap.get(sessionId)
+  if (prev !== undefined && now - prev < DEFAULTS.debounceMs) return
+  lastFlipMap.set(sessionId, now)
+
+  try {
+    // The board rejects "running task cannot be moved" for an already-running
+    // card; a stale race is not an error here, so swallow it as a log line.
+    host.tasks.setStatus(task.id, 'running', DEFAULTS.initiator)
+    ctx.logger.info(
+      `[dsh-auto-flip] flipped task ${task.id} -> running on resumed session ${sessionId}`,
+    )
+  } catch (error) {
+    // The board isolates extension callbacks; still catch so one refusal can
+    // never unregister a subscription or abort a teardown path.
+    ctx.logger.warn(`[dsh-auto-flip] could not flip task ${task.id}: ${String(error)}`)
+  }
+}
+
+/* --------------------------------- tools --------------------------------- */
+
+/**
+ * Build the `task_board_bind` tool the agent calls to bind a card to its
+ * current dialog session. Uses `exec.agent` (the session-bound agent) so the
+ * binding is captured from the calling session without the agent having to
+ * pass its own session id.
+ */
+function buildBindTool(
+  ctx: Context,
+  host: BoardExtensionHost,
+  extensionId: string,
+): unknown {
+  return {
+    name: 'task_board_bind',
+    description:
+      'Bind a task-board card to THIS dialog session, so the card is flipped ' +
+      'back to running automatically whenever this dialog keeps working it ' +
+      'after the card settled (done / backlog). Call this right after ' +
+      'task_board_create for a card you intend to work directly in this ' +
+      'conversation instead of via task_board_run. The binding is persisted ' +
+      'in the card. Does not open a new execution session.',
+    parameters: {
+      taskId: {
+        type: 'string',
+        required: true,
+        description: 'The task id to bind to the current dialog session.',
+      },
+    },
+    output: {
+      schema: { type: 'json' },
+      render: (value: unknown) => JSON.stringify(value),
+    },
+    async execute(args: { taskId: string }, exec: { agent?: { id?: string } }) {
+      const sessionId = exec?.agent?.id
+      if (typeof sessionId !== 'string' || sessionId.length === 0) {
+        throw new Error('task_board_bind: cannot determine the current session')
+      }
+      const taskId = args.taskId
+      const task = host.tasks.get(taskId)
+      if (task === undefined) {
+        throw new Error(`task_board_bind: task not found: ${taskId}`)
+      }
+      const existing = boundDialogSession(task, extensionId)
+      if (existing === sessionId) {
+        return { ok: true, taskId, sessionId, alreadyBound: true }
+      }
+      // Persist the binding in the card's integration slot for this extension.
+      host.integration.write(taskId, { dialogSession: sessionId, boundAt: Date.now() })
+      // Reflect the dialog activity immediately: a settled bound card becomes
+      // running the moment it is bound.
+      if (task.status === 'backlog' || task.status === 'done') {
+        try {
+          host.tasks.setStatus(taskId, 'running', DEFAULTS.initiator)
+          ctx.logger.info(
+            `[dsh-auto-flip] bound task ${taskId} to session ${sessionId}; flipped -> running`,
+          )
+        } catch (error) {
+          ctx.logger.warn(`[dsh-auto-flip] could not flip bound task ${taskId}: ${String(error)}`)
+        }
+      } else {
+        ctx.logger.info(
+          `[dsh-auto-flip] bound task ${taskId} to session ${sessionId} (status ${task.status} untouched)`,
+        )
+      }
+      return { ok: true, taskId, sessionId, alreadyBound: false }
+    },
+  }
+}
+
+/* --------------------------------- entry --------------------------------- */
+
+/**
+ * Cordis plugin entry. Mounts the event subscription and registers the board
+ * extension once the taskBoard service becomes available.
+ */
+export function apply(ctx: Context): void {
+  // Always register the agent listener: when the board is absent the handler
+  // simply never finds a task and stays silent (graceful degradation).
+  let hostRef: BoardExtensionHost | undefined = undefined
+  ctx.on('agent/inbox/inserted', (payload: { agent?: { id?: string } }) => {
+    if (hostRef === undefined) return
+    try {
+      handleInboxInserted(ctx, hostRef, payload, DEFAULTS.extensionId)
+    } catch (error) {
+      // Context isolation per the board contract: a failing callback is logged
+      // and never allowed to interrupt the event loop or the boot sequence.
+      ctx.logger.warn(`[dsh-auto-flip] inbox handler failed: ${String(error)}`)
+    }
+  })
+  let disposeBindTool: (() => void) | undefined = undefined
+
+  // Register the extension when the board is ready; a deployment without the
+  // board leaves this fiber inert, so the plugin still boot mounts safely.
+  ctx.inject([TASK_BOARD_SERVICE_NAME] as never, (scoped) => {
+    const board = scoped[TASK_BOARD_SERVICE_NAME as keyof typeof scoped] as
+      | { registerExtension?(ext: BoardExtensionRegistration): void }
+      | undefined
+    if (board === undefined || typeof board.registerExtension !== 'function') return
+    board.registerExtension({
+      id: DEFAULTS.extensionId,
+      apiVersion: 1,
+      start: (capabilities: BoardExtensionHost) => {
+        hostRef = capabilities
+        // Surface the bind tool only once the host face is present.
+        if (
+          typeof capabilities.registerTool === 'function' &&
+          disposeBindTool === undefined
+        ) {
+          disposeBindTool = capabilities.registerTool(
+            buildBindTool(ctx, capabilities, DEFAULTS.extensionId),
+          )
+        }
+      },
+      stop: () => {
+        if (typeof disposeBindTool === 'function') {
+          try {
+            disposeBindTool()
+          } catch (_) {
+            /* ignore */
+          }
+          disposeBindTool = undefined
+        }
+        hostRef = undefined
+      },
+    })
+  })
+}

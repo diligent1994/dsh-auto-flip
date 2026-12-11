@@ -1,0 +1,7 @@
+node_modules/
+lib/
+*.tgz
+*.log
+.vscode/
+.idea/
+.DS_Store
